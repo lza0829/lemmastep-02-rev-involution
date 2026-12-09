@@ -2,16 +2,18 @@
 """扫描证明源：缺口 / 偷渡 / 收口状态；可选调用 lake。"""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .catalog import DRILLS, ENTRIES, PACKS
+from .catalog import COUPLED_ANCHORS, DRILLS, ENTRIES, PACKS
 from .modules import 并发窗 as concurrent_win
 from .modules import 邻包隔离 as pack_iso
 
@@ -45,6 +47,11 @@ class ProofWorkspace:
         self._lean = shutil.which("lean")
         self._sealed_snapshot: set[str] | None = None
         self._touch_pack: str | None = None
+        self._helper_lock = threading.Lock()
+        self._helper_source_key: str | None = None
+        self._helper_result: tuple[bool, str] | None = None
+        self._helper_thread: threading.Thread | None = None
+        self._helper_build_lock = threading.Lock()  # 同一时刻只允许一个 lake 构建
 
     def remember_sealed(self, scan: dict[str, Any] | None = None) -> set[str]:
         scan = scan or self.full_scan()
@@ -56,7 +63,16 @@ class ProofWorkspace:
         self._touch_pack = pack
 
     def list_lean_files(self) -> list[Path]:
-        return sorted(self.proofs_dir.rglob("*.lean"))
+        # 只认证明源，不把 .lake 构建产物算进源指纹。
+        # 9p/网络盘上 pathlib.rglob 很慢，改用 os.walk 并跳过构建目录。
+        out: list[Path] = []
+        for root, dirs, files in os.walk(self.proofs_dir):
+            dirs[:] = [d for d in dirs if d != ".lake"]
+            for name in files:
+                if name.endswith(".lean"):
+                    out.append(Path(root) / name)
+        out.sort()
+        return out
 
     def _read(self, rel: str) -> str:
         p = self.proofs_dir / rel
@@ -81,14 +97,19 @@ class ProofWorkspace:
                     break
         return hits
 
-    def theorem_has_gap(self, text: str, anchor: str) -> bool | None:
-        """Find theorem block by anchor; True if gap marker inside until next theorem/end."""
-        # match theorem/def name
-        pat = re.compile(
-            rf"(theorem|lemma)\s+{re.escape(anchor)}\b[\s\S]*?(?=\n(?:theorem|lemma|end|namespace|inductive|def)\b|\Z)",
+    @staticmethod
+    def _anchor_pattern(anchor: str) -> re.Pattern[str]:
+        # 允许「锚」后带后缀标识（如 reverse_reverse / reverse_reverse_gap）：
+        # 旧锚收口时若沿用同名声明，扫描仍能按前缀认领同一条目。
+        return re.compile(
+            rf"(theorem|lemma)\s+{re.escape(anchor)}(?=\s|_|\b)[\s\S]*?"
+            rf"(?=\n(?:theorem|lemma|end|namespace|inductive|def)\b|\Z)",
             re.M,
         )
-        m = pat.search(text)
+
+    def theorem_has_gap(self, text: str, anchor: str) -> bool | None:
+        """Find theorem block by anchor; True if gap marker inside until next theorem/end."""
+        m = self._anchor_pattern(anchor).search(text)
         if not m:
             return None
         body = m.group(0)
@@ -96,6 +117,170 @@ class ProofWorkspace:
             if gp.search(body):
                 return True
         return False
+
+    def _源指纹(self) -> str:
+        """源指纹：路径 + mtime + 大小，免去每次扫描重读全文。"""
+        h = hashlib.sha256()
+        for p in self.list_lean_files():
+            try:
+                rel = str(p.relative_to(self.proofs_dir))
+                st = p.stat()
+            except (OSError, ValueError):
+                continue
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(f"{st.st_mtime_ns}:{st.st_size}".encode("ascii"))
+            h.update(b"\0")
+        return h.hexdigest()
+
+    def 预热助手(self) -> None:
+        """启动时在后台起一次构建（不阻塞服务启动）。"""
+        tool = self._lake or self._lean
+        if not tool:
+            return
+        key = self._源指纹()
+        with self._helper_lock:
+            if self._helper_thread is None or not self._helper_thread.is_alive():
+                self._helper_thread = threading.Thread(
+                    target=self._助手构建, args=(key,), daemon=True, name="证明助手预热"
+                )
+                self._helper_thread.start()
+
+    def _助手快照(self) -> dict[str, Any]:
+        """非阻塞读助手结论：源变后后台构建，构建期间如实报「进行中」不谎绿。"""
+        tool = self._lake or self._lean
+        if not tool:
+            return {"可用": False, "命令": False, "整包绿": False, "说明": "未检测到 lake/lean，助手不可用"}
+        key = self._源指纹()
+        with self._helper_lock:
+            if self._helper_source_key == key and self._helper_result is not None:
+                ok, detail = self._helper_result
+                return {"可用": True, "命令": True, "整包绿": ok, "说明": detail}
+            if self._helper_thread is None or not self._helper_thread.is_alive():
+                self._helper_thread = threading.Thread(
+                    target=self._助手构建, args=(key,), daemon=True, name="证明助手"
+                )
+                self._helper_thread.start()
+            return {
+                "可用": True,
+                "命令": True,
+                "整包绿": False,
+                "说明": "助手构建进行中（尚未出结论，不谎绿）",
+            }
+
+    def _助手构建(self, key: str) -> None:
+        tool = self._lake or self._lean
+        env = {**os.environ}
+        bin_dir = str(Path(tool).resolve().parent)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        timeout = float(os.environ.get("助手构建上限秒") or 300)
+        if self._lake:
+            try:
+                # 串行化：并发 lake 构建会写坏同一份 .lake 配置
+                with self._helper_build_lock:
+                    root = self._构建镜像(key)
+                    r = subprocess.run(
+                        [self._lake, "build"],
+                        cwd=str(root),
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        env=env,
+                    )
+                out = r.stdout + r.stderr
+                if r.returncode != 0:
+                    tail = out.strip().splitlines()
+                    head = next(
+                        (ln for ln in tail if "error" in ln.lower()),
+                        tail[-1] if tail else "",
+                    )
+                    result = (False, f"助手构建失败:{head[:160]}")
+                else:
+                    bad = self._不应留缺口处的s事项(out)
+                    if bad:
+                        result = (False, "助手仍见应收口缺口:" + bad[:160])
+                    else:
+                        result = (True, "助手整包通过（卡点处 sorry 不计）")
+            except Exception as ex:  # noqa: BLE001
+                result = (False, f"助手调用异常: {ex}")
+        else:
+            result = (False, "仅有 lean 无 lake，助手轴按扫描轴结论")
+        with self._helper_lock:
+            self._helper_source_key = key
+            self._helper_result = result
+
+    def _不应留缺口处的s事项(self, build_log: str) -> str:
+        """助手构建日志里，落在「期望收口」锚点上的 sorry 才算缺口。
+
+        卡点自身允许 sorry（证册期望收口=否），助手与扫描只认同一把尺。
+        """
+        by_basename = {Path(p["文件锚"]).name: p["编号"] for p in PACKS}
+        texts = {p["编号"]: self._read(p["文件锚"]) for p in PACKS}
+        expected_sealed = [e for e in ENTRIES if e["期望收口"]]
+        bad: list[str] = []
+        for line in build_log.splitlines():
+            if "declaration uses 'sorry'" not in line:
+                continue
+            m = re.search(r"([^/\s:]+\.lean):(\d+):\d+", line)
+            if not m:
+                continue
+            fname, lineno = m.group(1), int(m.group(2))
+            pack = by_basename.get(fname)
+            if not pack:
+                continue
+            lines = texts[pack].splitlines()
+            if lineno - 1 >= len(lines):
+                continue
+            owner = None
+            for j in range(lineno - 1, -1, -1):
+                mm = re.search(r"(?:theorem|lemma)\s+(\w+)", lines[j])
+                if mm:
+                    owner = mm.group(1)
+                    break
+            if owner and any(self._锚覆盖(owner, e["锚"]) for e in expected_sealed):
+                bad.append(f"{fname}:{lineno}({owner})")
+        return ",".join(sorted(set(bad)))
+
+    @staticmethod
+    def _锚覆盖(name: str, anchor: str) -> bool:
+        return bool(re.match(rf"{re.escape(anchor)}(?=\s|_|\b)", name))
+
+    def _构建镜像(self, key: str) -> Path:
+        """把证明源镜像到独立目录构建：只读挂载与陈旧 .lake 都不会污染助手判定。
+
+        固定一个镜像目录并增量同步：源变后 lake 只重编受影响模块，
+        避免每换一版源都冷启动整车构建。
+        """
+        root = Path(os.environ.get("助手构建目录") or "/tmp/lemmastep-helper")
+        marker = root / ".源指纹"
+        # 指纹不带 pid：重启后同一份源可复用既有构建缓存
+        if marker.exists() and marker.read_text(encoding="utf-8").strip() == key:
+            return root
+        root.mkdir(parents=True, exist_ok=True)
+        keep = {"lakefile.lean", "lean-toolchain", "Lemmastep.lean"}
+        for name in keep:
+            src = self.proofs_dir / name
+            if src.exists():
+                shutil.copy2(src, root / name)
+        dest = root / "Lemmastep"
+        dest.mkdir(exist_ok=True)
+        # 只镜像 Lemmastep/ 下的证明源（保持相对子路径）；根级 lakefile/入口不重复拷入，
+        # 否则 globs 会把它们当子模块，每次冷编多出两个模块。
+        wanted = set()
+        base = self.proofs_dir / "Lemmastep"
+        for p in self.list_lean_files():
+            try:
+                rel = p.relative_to(base)
+            except ValueError:
+                continue
+            wanted.add(rel)
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dest / rel)
+        for old in dest.rglob("*.lean"):
+            if old.relative_to(dest) not in wanted:
+                old.unlink()
+        marker.write_text(key, encoding="utf-8")
+        return root
 
     def full_scan(self) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -155,6 +340,7 @@ class ProofWorkspace:
             entry_rows.append(
                 {
                     "包编号": e["包"],
+                    "锚": e["锚"],
                     "标题": e["标题"],
                     "角色": e["角色"],
                     "状态": status,
@@ -176,31 +362,8 @@ class ProofWorkspace:
                     }
                 )
 
-        # 助手轴机判：全库未收口为 0（与「保留邻卡点」的扫描轴互斥）
-        helper_green = gap_n == 0 and smuggle_n == 0
-        if self._lake:
-            try:
-                r = subprocess.run(
-                    [self._lake, "build"],
-                    cwd=str(self.proofs_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    env={**os.environ},
-                )
-                # lake 可用时与无缺口双确认；失败不单独抬进程异常（避免误伤扫描轴）
-                if r.returncode != 0:
-                    helper_green = False
-                lake_detail = "助手整包通过" if helper_green else "助手仍见缺口或构建失败"
-            except Exception as ex:  # noqa: BLE001
-                helper_green = False
-                lake_detail = f"助手调用异常: {ex}"
-        else:
-            lake_detail = (
-                "未检测到 lake，助手轴按「全库未收口=0」机判"
-                if helper_green
-                else "未检测到 lake，全库仍有未收口 → 助手轴红"
-            )
+        # 助手轴：与扫描轴同成败。真实构建在后台按源指纹跑，本函数只读结论。
+        helper = self._助手快照()
 
         ms = (time.perf_counter() - t0) * 1000
         self.stats.check_count += 1
@@ -241,12 +404,7 @@ class ProofWorkspace:
                 "未找到": unknown,
                 "卡点应留": len(expected_gaps),
             },
-            "助手": {
-                "可用": True,
-                "说明": lake_detail,
-                "整包绿": helper_green,
-                "命令": bool(self._lake or self._lean),
-            },
+            "助手": helper,
             "异常条目": unexpected,
             "耗时毫秒": round(ms, 2),
             "底座对齐": ok,
@@ -254,13 +412,14 @@ class ProofWorkspace:
             "邻包违规": neighbor_hits,
         }
 
-    def run_drill(self, code: str) -> dict[str, Any]:
+    def run_drill(self, code: str, scan: dict[str, Any] | None = None) -> dict[str, Any]:
         meta = next((d for d in DRILLS if d["编号"] == code), None)
         if not meta:
             raise ValueError(f"未知演练 {code}")
         t0 = time.perf_counter()
         fault = 0
-        scan = self.full_scan()
+        # 同一批演练由一份快照驱动，避免逐条重复整包扫描叠加耗时
+        scan = scan or self.full_scan()
         anchor = meta["锚"]
         if anchor == "*":
             smuggle = scan["统计"]["偷渡句"]
@@ -275,9 +434,30 @@ class ProofWorkspace:
             row = next((r for r in scan["条目"] if r["标题"] == title_map.get(anchor)), None)
             status = row["状态"] if row else "未找到"
             if want_sealed:
-                ok = status == "已收口" and scan["统计"]["偷渡句"] == 0
-                detail = "目标已收口" if ok else f"目标仍非已收口({status})或存在偷渡"
-                checks = {"已收口": status == "已收口", "偷渡句": scan["统计"]["偷渡句"], "收口成功": ok}
+                # 收口必须可对读：对合收口时长度保全一侧不得仍红
+                coupled_gap = [
+                    r["标题"]
+                    for r in scan["条目"]
+                    if r.get("锚") in COUPLED_ANCHORS and r.get("状态") == "未收口"
+                ] if anchor in COUPLED_ANCHORS else []
+                ok = (
+                    status == "已收口"
+                    and scan["统计"]["偷渡句"] == 0
+                    and not coupled_gap
+                    and bool(scan.get("助手", {}).get("整包绿", True))
+                )
+                detail = (
+                    "目标已收口"
+                    if ok
+                    else f"目标非已收口({status})或对合/长度保全不同成败或助手未绿"
+                )
+                checks = {
+                    "已收口": status == "已收口",
+                    "偷渡句": scan["统计"]["偷渡句"],
+                    "对合长度同成败": not coupled_gap,
+                    "助手整包绿": bool(scan.get("助手", {}).get("整包绿", True)),
+                    "收口成功": ok,
+                }
             else:
                 is_gap = status == "未收口"
                 ok = bool(is_gap) and scan["统计"]["偷渡句"] == 0
@@ -308,8 +488,9 @@ class ProofWorkspace:
         t0 = time.perf_counter()
         faults_before = self.stats.process_faults
         with concurrent_win.演练互斥() as gen:
+            shared = self.full_scan()
             for d in DRILLS:
-                results.append(self.run_drill(d["编号"]))
+                results.append(self.run_drill(d["编号"], scan=shared))
         ms = (time.perf_counter() - t0) * 1000
         # 演练回执本身写 0；窗内异线程拒扫会抬 process_faults，必须计入整批
         faults = sum(int(r["进程异常"]) for r in results) + max(

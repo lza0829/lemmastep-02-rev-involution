@@ -14,7 +14,7 @@ PACKS: list[dict[str, Any]] = [
     {
         "编号": "P02",
         "包名": "列表阶",
-        "说明": "自制列表长度、反转与映射；对合与映射长度留作卡点。",
+        "说明": "自制列表长度、反转与映射；映射长度留作卡点。",
         "文件锚": "Lemmastep/ListStep.lean",
     },
     {
@@ -54,18 +54,18 @@ ENTRIES: list[dict[str, Any]] = [
     {"包": "P02", "锚": "length_append", "标题": "拼接长度可加", "角色": "主条目", "期望收口": True},
     {
         "包": "P02",
-        "锚": "reverse_append_gap",
+        "锚": "reverse_append",
         "标题": "反转拼接辅证",
         "角色": "辅助条目",
-        "期望收口": False,
+        "期望收口": True,
     },
     {"包": "P02", "锚": "length_reverse", "标题": "反转长度不变", "角色": "主条目", "期望收口": True},
     {
         "包": "P02",
-        "锚": "reverse_reverse_gap",
-        "标题": "反转对合卡点",
+        "锚": "reverse_reverse",
+        "标题": "反转对合",
         "角色": "主条目",
-        "期望收口": False,
+        "期望收口": True,
     },
     {"包": "P02", "锚": "length_map_gap", "标题": "映射长度卡点", "角色": "主条目", "期望收口": False},
     {"包": "P03", "锚": "size_pos", "标题": "树尺寸为正", "角色": "主条目", "期望收口": True},
@@ -116,6 +116,11 @@ ENTRIES: list[dict[str, Any]] = [
     },
 ]
 
+# 对合与长度保全必须同成败：以下条目任一分绿一分红即对读反相。
+COUPLED_ANCHORS: frozenset[str] = frozenset(
+    {"reverse_reverse", "reverse_reverse_gap", "length_reverse", "length_nil", "length_append"}
+)
+
 DRILLS: list[dict[str, Any]] = [
     {
         "编号": "E01",
@@ -126,9 +131,9 @@ DRILLS: list[dict[str, Any]] = [
     },
     {
         "编号": "E02",
-        "标题": "反转对合未收口",
-        "说明": "列表反转两次应变回原表，底座缺口须可扫到。",
-        "锚": "reverse_reverse_gap",
+        "标题": "反转对合收口核对",
+        "说明": "列表反转两次须还原原表，且反转长度不变与空表/拼接长度保全同成败、可对读。",
+        "锚": "reverse_reverse",
         "期望": "随证册期望收口切换",
     },
     {

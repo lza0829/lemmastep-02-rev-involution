@@ -58,7 +58,9 @@ def main() -> int:
                 ensure_ascii=False,
             )
         )
-        time.sleep(0.25)
+        # 摘要是秒级时间戳：跨到下一秒再开下一轮，否则快扫轮次会撞在同一秒
+        sleep_until = (time.time() // 1.0) + 1.1
+        time.sleep(max(0.0, sleep_until - time.time()))
     if len(set(stamps)) < args.rounds:
         print("ERR timestamps not unique", flush=True)
         return 2

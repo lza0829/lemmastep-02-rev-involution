@@ -30,12 +30,29 @@ theorem length_append {α : Type} (xs ys : L α) :
   induction xs with
   | nil => simp [append, length]
   | cons x xs ih =>
-      simp [append, length, ih, Nat.add_assoc]
+      simp [append, length, ih]
+      ac_rfl
 
-/-- 辅助：反转与拼接（对合卡点依赖；底座先留缺口逼补辅证） -/
-theorem reverse_append_gap {α : Type} (xs ys : L α) :
+/-- 辅助：右单位 -/
+theorem append_nil {α : Type} (xs : L α) : append xs nil = xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [append, ih]
+
+/-- 辅助：拼接结合 -/
+theorem append_assoc {α : Type} (xs ys zs : L α) :
+    append (append xs ys) zs = append xs (append ys zs) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [append, ih]
+
+/-- 辅助：反转与拼接（反转对合依赖） -/
+theorem reverse_append {α : Type} (xs ys : L α) :
     reverse (append xs ys) = append (reverse ys) (reverse xs) := by
-  sorry
+  induction xs with
+  | nil => simp [append, reverse, append_nil]
+  | cons x xs ih =>
+      simp [append, reverse, ih, append_assoc]
 
 theorem length_reverse {α : Type} (xs : L α) :
     length (reverse xs) = length xs := by
@@ -44,10 +61,13 @@ theorem length_reverse {α : Type} (xs : L α) :
   | cons x xs ih =>
       simp [reverse, length_append, length, ih, Nat.add_comm]
 
-/-- 卡点：反转对合（需 reverse_append 辅证） -/
-theorem reverse_reverse_gap {α : Type} (xs : L α) :
+/-- 反转对合：两次反转还原原表 -/
+theorem reverse_reverse {α : Type} (xs : L α) :
     reverse (reverse xs) = xs := by
-  sorry
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+      simp [reverse, append, reverse_append, append_nil, ih]
 
 /-- 卡点：map 保长 -/
 theorem length_map_gap {α β : Type} (f : α → β) (xs : L α) :

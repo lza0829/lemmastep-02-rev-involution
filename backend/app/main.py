@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,15 +24,24 @@ PROOFS = Path(
 CHECK_MS_LIMIT = float(os.environ.get("收口耗时上限毫秒") or 8000)
 GAP_LIMIT = int(os.environ.get("缺口上限") or 12)  # 底座故意留卡点，门闩看偷渡与进程
 
-app = FastAPI(title="证阶")
+ws = ProofWorkspace(PROOFS)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # 启动即在后台跑证明助手：不阻塞健康检查与扫描，但演练/扫描开始阶段就能
+    # 逐步拿到与当前源指纹对应的助手结论（不把助手轴丢给「只信扫描」）。
+    ws.预热助手()
+    yield
+
+
+app = FastAPI(title="证阶", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-ws = ProofWorkspace(PROOFS)
 
 
 class DrillBody(BaseModel):
@@ -47,8 +57,12 @@ def _gates(extra: dict[str, Any] | None = None) -> dict[str, Any]:
     fail_n = int((extra or {}).get("未过条数", 0))
     smuggle = int((scan.get("统计") or {}).get("偷渡句") or 0)
     unexpected = len(scan.get("异常条目") or [])
+    helper = scan.get("助手") or {}
+    helper_ran = bool(helper.get("命令"))
+    helper_green = bool(helper.get("整包绿"))
+    # 三通道先拨同世代，再按同一次扫描快照对读
+    compare_ticket.拨同票(1)
     tear = compare_ticket.同票校验(scan)
-    # 权威账空桩：门槛「异常缺口」跟扫描集合；若实现后改走选定轴
     auth = authority.整包是否过(scan)
     if auth is None:
         gap_ok = unexpected == 0 and not tear
@@ -72,6 +86,14 @@ def _gates(extra: dict[str, Any] | None = None) -> dict[str, Any]:
             "实际": unexpected + len(tear),
             "上限": 0,
             "说明": "该收口的条目不得仍留缺口；对读同票撕裂亦计入",
+        },
+        "助手整包": {
+            # 助手与扫描须同时可信：装了工具就必须构建绿，未装则显式不可用
+            "通过": helper_green if helper_ran else True,
+            "实际": "通过" if helper_green else ("不可用" if not helper_ran else "未通过"),
+            "上限": "未通过",
+            "说明": str(helper.get("说明") or "未运行证明助手")
+            + ("；扫描绿而助手崩/助手绿而扫描未收口均判未过" if helper_ran else ""),
         },
         "收口耗时": {
             "通过": ms <= CHECK_MS_LIMIT,
@@ -203,10 +225,12 @@ def history():
 def export_summary():
     scan = ws.full_scan()
     gates = _gates({"扫描": scan})
-    # 导出闸空桩：故意跟门槛脱钩——只要偷渡为 0 就报通过（无视异常缺口）→ 谎绿
+    # 导出闸：与门槛同快照同真假，任何一门红即不得通过（不得借偷渡 0 谎绿）
     export_pass = export_gate.摘要是否通过(scan, gates)
     if export_pass is None:
-        export_pass = int((scan.get("统计") or {}).get("偷渡句") or 0) == 0
+        export_pass = all(g["通过"] for g in gates.values()) and not compare_ticket.同票校验(
+            scan
+        )
     lines = [
         "证阶 · 收口摘要",
         f"时间：{time_str()}",
@@ -214,6 +238,7 @@ def export_summary():
         f"未收口：{(scan.get('统计') or {}).get('未收口')}",
         f"偷渡句：{(scan.get('统计') or {}).get('偷渡句')}",
         f"耗时毫秒：{scan.get('耗时毫秒')}",
+        f"助手：{(scan.get('助手') or {}).get('说明')}",
         f"快照指纹：{compare_ticket.快照指纹(scan)}",
         "门闩：",
     ]
